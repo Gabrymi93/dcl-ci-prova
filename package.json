@@ -1,0 +1,8 @@
+{
+  "name": "dcl-ci-prova",
+  "private": true,
+  "description": "Prove della CI di data-explorer (U-02): check obbligatori, fork, npm rebuild senza rete. Nessun dato.",
+  "dependencies": {
+    "esbuild": "0.28.2"
+  }
+}

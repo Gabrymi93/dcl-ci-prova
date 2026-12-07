@@ -1,0 +1,132 @@
+name: PR Check (prova)
+
+# Stessa forma dei job di pr-check.yml di data-explorer (review/u02-ci-pr-check):
+# classify → offline → integration; fork che fallisce prima del checkout;
+# avvio del maintainer senza input su un branch del repository.
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  classify:
+    runs-on: ubuntu-latest
+    outputs:
+      integration: ${{ steps.classify.outputs.integration }}
+      fork: ${{ steps.fork.outputs.fork }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: SHA
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          {
+            echo "### classify"
+            echo "- evento: $GITHUB_EVENT_NAME, ref: $GITHUB_REF"
+            echo "- github.sha: $GITHUB_SHA"
+            echo "- pull_request.head.sha: ${HEAD_SHA:-n/d}"
+            echo "- checkout (git rev-parse HEAD): $(git rev-parse HEAD)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Fork or maintainer run
+        id: fork
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+        run: |
+          fork=false
+          if [ "$EVENT" = pull_request ] && [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then fork=true; fi
+          echo "fork=$fork" >> "$GITHUB_OUTPUT"
+
+      - name: Classify
+        id: classify
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then echo "integration=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+          scenario=$(cat ci-test/scenario)
+          echo "scenario: $scenario"
+          case "$scenario" in
+            skip) echo "integration=false" >> "$GITHUB_OUTPUT" ;;
+            run) echo "integration=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::classificazione fallita (scenario $scenario)"; exit 1 ;;
+          esac
+
+  offline:
+    needs: classify
+    runs-on: ubuntu-latest
+    steps:
+      - name: "Preparazione (rete): checkout"
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: "Preparazione (rete): Node"
+        uses: actions/setup-node@v6
+        with:
+          node-version: "20"
+
+      - name: "Preparazione (rete): dipendenze npm"
+        run: npm ci --ignore-scripts
+
+      - name: Verify network isolation
+        run: python3 scripts/ci_offline.py probe
+
+      - name: Install scripts (no network)
+        env:
+          NPM_CONFIG_UPDATE_NOTIFIER: "false"
+        run: python3 scripts/ci_offline.py run -- npm rebuild --offline
+
+      - name: esbuild without network
+        run: |
+          python3 scripts/ci_offline.py run -- node scripts/esbuild-check.js
+
+      - name: Network really absent
+        run: |
+          python3 scripts/ci_offline.py run -- python3 scripts/net-check.py
+
+  integration:
+    needs: [classify, offline]
+    if: needs.classify.outputs.integration == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fork PR requires maintainer validation
+        if: needs.classify.outputs.fork == 'true'
+        env:
+          SHA: ${{ github.event.pull_request.head.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          {
+            echo "### Build di integrazione non eseguito (PR da fork)"
+            echo "    git fetch origin pull/$PR/head && git push origin $SHA:refs/heads/ci/fork-pr-$PR"
+            echo "    gh workflow run pr-check.yml --ref ci/fork-pr-$PR"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::PR da fork: validazione del maintainer richiesta sul commit $SHA"
+          exit 1
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Integration (prova, nessun dato)
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          {
+            echo "### integration"
+            echo "- github.sha: $GITHUB_SHA"
+            echo "- pull_request.head.sha: ${HEAD_SHA:-n/d}"
+            echo "- checkout: $(git rev-parse HEAD)"
+          } >> "$GITHUB_STEP_SUMMARY"
